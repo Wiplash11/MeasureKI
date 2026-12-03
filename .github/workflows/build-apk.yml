@@ -1,0 +1,110 @@
+name: APK bauen
+
+on:
+  push:
+    branches-ignore: [ build-log ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Code holen
+        uses: actions/checkout@v5
+
+      - name: Java 17 einrichten
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Gradle einrichten
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Projekt vorbereiten (ZIP automatisch entpacken)
+        run: |
+          # Fall A: Projektordner wurde als Unterordner hochgeladen (z. B. MeasureKI/settings.gradle.kts)
+          if [ ! -f settings.gradle.kts ]; then
+            SUB=$(find . -mindepth 2 -maxdepth 4 -name settings.gradle.kts -not -path './.git/*' | head -n 1)
+            if [ -n "$SUB" ]; then
+              echo "Projekt liegt in $(dirname "$SUB") - wird nach oben kopiert"
+              cp -a "$(dirname "$SUB")"/. .
+            fi
+          fi
+          # Fall B: Projekt wurde als ZIP-Datei hochgeladen
+          if [ ! -f settings.gradle.kts ]; then
+            ZIP=$(find . -maxdepth 3 -iname '*.zip' -not -path './.git/*' | head -n 1)
+            if [ -z "$ZIP" ]; then
+              echo "FEHLER: Keine Projektdateien gefunden. Bitte MeasureKI-Projekt.zip ins Repo hochladen." | tee build-log.txt
+              exit 1
+            fi
+            echo "Entpacke $ZIP"
+            rm -rf /tmp/projekt && mkdir -p /tmp/projekt
+            unzip -q -o "$ZIP" -d /tmp/projekt
+            ROOT=$(dirname "$(find /tmp/projekt -name settings.gradle.kts -not -path '*/.git/*' | head -n 1)")
+            if [ -z "$ROOT" ] || [ ! -f "$ROOT/settings.gradle.kts" ]; then
+              echo "FEHLER: In $ZIP liegt kein Android-Projekt (settings.gradle.kts fehlt)." | tee build-log.txt
+              exit 1
+            fi
+            cp -a "$ROOT"/. .
+          fi
+          ls -la
+
+      - name: KI-Modell laden
+        run: |
+          mkdir -p app/src/main/assets/models
+          curl -fsSL --retry 3 -o app/src/main/assets/models/efficientdet_lite0.tflite \
+            https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite \
+            && ls -l app/src/main/assets/models \
+            || { rm -f app/src/main/assets/models/efficientdet_lite0.tflite; echo "Modell nicht geladen - App nutzt ML Kit"; }
+
+      - name: APK bauen
+        run: |
+          set -o pipefail
+          gradle assembleRelease --no-daemon --stacktrace --continue 2>&1 | tee build-log.txt
+
+      - name: APK umbenennen
+        run: cp app/build/outputs/apk/release/app-release.apk MeasureKI.apk
+
+      - name: APK als Download speichern
+        uses: actions/upload-artifact@v5
+        with:
+          name: MeasureKI-APK
+          path: MeasureKI.apk
+
+      - name: Als Release veröffentlichen
+        if: github.ref_name == github.event.repository.default_branch
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: v1.1.${{ github.run_number }}
+          name: MeasureKI 1.1.${{ github.run_number }}
+          make_latest: 'true'
+          files: MeasureKI.apk
+
+      - name: Fehlerprotokoll veröffentlichen (nur bei Fehler)
+        if: failure()
+        run: |
+          mkdir -p /tmp/log
+          if [ -f build-log.txt ]; then cp build-log.txt /tmp/log/build-log.txt; else echo "Kein Build-Log vorhanden" > /tmp/log/build-log.txt; fi
+          grep -nE "^e: |error:|FEHLER|What went wrong|FAILURE|Could not|Execution failed|^> " /tmp/log/build-log.txt | head -300 > /tmp/log/fehler.txt || true
+          echo "Lauf ${{ github.run_number }} · Commit ${{ github.sha }}" > /tmp/log/info.txt
+          {
+            echo "## Build fehlgeschlagen"
+            echo '```'
+            head -80 /tmp/log/fehler.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cd /tmp/log
+          git init -q
+          git checkout -q -b build-log
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .
+          git commit -q -m "Build-Log Lauf ${{ github.run_number }}"
+          git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" build-log
